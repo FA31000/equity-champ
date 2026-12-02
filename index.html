@@ -119,6 +119,17 @@ tr.voided td:last-child { text-decoration: none }
 .legend i { width: 14px; height: 2px; border-radius: 2px; display: inline-block }
 .rules { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px }
 .rules div { font-size: 14px } .rules b { font-family: var(--f-mono) }
+.newsgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px }
+.ncard { border: 1px solid var(--line); border-radius: 12px; padding: 16px; display: grid; gap: 10px; align-content: start; background: var(--bg); min-width: 0 }
+.ncard .nh { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; justify-content: space-between }
+.ncard .holders { display: flex; flex-wrap: wrap; gap: 6px }
+.ncard .who-chip { font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 6px }
+.ncard .next { font-size: 13px; padding: 6px 10px; border-radius: 8px; background: var(--warn-soft); color: var(--warn) }
+.nitem { display: grid; gap: 2px; padding-top: 10px; border-top: 1px solid var(--line) }
+.nitem .nt { font-weight: 600 }
+.nitem .nd { font-size: 12px; color: var(--muted); font-family: var(--f-mono) }
+.nitem p { margin: 0; font-size: 14px }
+.nitem a { color: var(--muted); font-size: 12.5px }
 
 @media (max-width: 760px) {
   .board, .tables, .sides { grid-template-columns: 1fr }
@@ -139,6 +150,8 @@ tr.voided td:last-child { text-decoration: none }
   <nav class="tabs" role="tablist">
     <a href="#standings" role="tab" id="tab-standings">Standings</a>
     <a href="#orders" role="tab" id="tab-orders">Orders</a>
+    <a href="#news" role="tab" id="tab-news">News</a>
+    <a href="#penalties" role="tab" id="tab-penalties">Rules and Penalties</a>
   </nav>
 
   <div class="view" id="view-standings">
@@ -149,11 +162,6 @@ tr.voided td:last-child { text-decoration: none }
     <div class="muted" id="chartnote" style="font-size:13px"></div>
   </section>
   <section class="tables" id="holdings" aria-label="Holdings"></section>
-  <section class="panel" aria-label="Rules">
-    <h2>Rules</h2>
-    <div class="rules" id="rules"></div>
-    <p class="muted" style="margin:0;font-size:13px">Prices come from Interactive Brokers at fill time and are converted to USD at the live FX rate. An order without a typed price fills at the next live quote; while a market is closed it waits for the open. An order with a typed price fills right away at that price. Players without IBKR connected can still place orders: they fill when a player with IBKR has the page open.</p>
-  </section>
   </div>
 
   <div class="view" id="view-orders" hidden>
@@ -162,6 +170,31 @@ tr.voided td:last-child { text-decoration: none }
     <div class="row" style="justify-content:space-between"><h2>Everyone's orders</h2><span class="muted" id="logcount"></span></div>
     <div class="row" id="logfilters"></div>
     <div class="scroll" id="log"></div>
+  </section>
+  </div>
+
+  <div class="view" id="view-penalties" hidden>
+  <section class="panel" aria-label="Rules">
+    <h2>Rules</h2>
+    <div class="rules" id="rules"></div>
+    <p class="muted" style="margin:0;font-size:13px">Prices come from Interactive Brokers at fill time and are converted to USD at the live FX rate. An order without a typed price fills at the next live quote; while a market is closed it waits for the open. An order with a typed price fills right away at that price. Players without IBKR connected can still place orders: they fill when a player with IBKR has the page open.</p>
+  </section>
+  <section class="panel" aria-label="Penalty status">
+    <div class="row" style="justify-content:space-between"><h2>Penalties</h2><span class="mono" id="pennet"></span></div>
+    <div class="tables" id="penstatus"></div>
+  </section>
+  <section class="panel" aria-label="Penalty ledger">
+    <h2>Ledger</h2>
+    <div class="scroll" id="pen"></div>
+  </section>
+  </div>
+
+  <div class="view" id="view-news" hidden>
+  <section class="panel" aria-label="News on our holdings">
+    <div class="row" style="justify-content:space-between"><h2>News on what we hold</h2><span class="muted" id="newsupd" style="font-size:13px"></span></div>
+    <div class="row" id="newsfilters"></div>
+    <div class="newsgrid" id="news"></div>
+    <p class="muted" style="margin:0;font-size:13px">Headlines are gathered by Claude from public web sources and summarised; they don't update by themselves. Ask Claude to refresh the news when holdings change. Not investment advice.</p>
   </section>
   </div>
 </div>
@@ -176,7 +209,11 @@ const UNDO_MS = 15 * 60e3;
 const handled = new Set();
 const LF = { who: "all", undone: false };
 let confirmUndo = null;
-const DEFAULTS = { startCash: 10000, maxPositionPct: 0.25, minWeeklyTradePct: 0.10, missedWeekPenalty: 100, maxHoldings: 10, startedAt: null, names: { p1: "FA", p2: "Louis" } };
+const NF = { who: "all" };
+let NEWS = {};
+const DEFAULTS = { startCash: 10000, maxPositionPct: 0.25, minWeeklyTradePct: 0.10, missedWeekPenalty: 100, maxHoldings: 10, startedAt: null, names: { p1: "FA", p2: "Louis" },
+  cashMaxPct: 0.10, cashGraceMs: 4 * 36e5, cashPenalty: 25, cashRuleFrom: 1795789800000, penaltyToOpponent: true };
+const oppOf = (k) => k === "p1" ? "p2" : "p1";
 const SEATS = ["p1", "p2"];
 const TAB = Math.random().toString(36).slice(2);
 // Quote currency by listing country. GBX/ZAC/ILA are minor units (1/100 of GBP/ZAR/ILS).
@@ -223,40 +260,99 @@ const routeEx = (inst) => inst.country === "US" ? "SMART" : inst.exchange;
 function payloadOf(res) { let p = res?.payload; if (typeof p === "string") { try { p = JSON.parse(p); } catch {} } return p; }
 
 // ---------- portfolio maths ----------
-function replay(seat, upTo) {
+// ---------- US market calendar (NYSE regular hours, UTC ms) ----------
+const HOLIDAYS = new Set(["2026-11-26","2026-12-25","2027-01-01","2027-01-18","2027-02-15","2027-03-26","2027-05-31","2027-06-18","2027-07-05","2027-09-06","2027-11-25","2027-12-24",
+  "2028-01-17","2028-02-21","2028-04-14","2028-05-29","2028-06-19","2028-07-04","2028-09-04","2028-11-23","2028-12-25"]);
+const HALF_DAYS = new Set(["2026-11-27","2026-12-24","2027-11-26","2028-11-24"]);
+function nthSunday(y, m, n) { const dow = new Date(Date.UTC(y, m, 1)).getUTCDay(); return 1 + (7 - dow) % 7 + 7 * (n - 1); }
+function etOffsetH(t) { const y = new Date(t).getUTCFullYear(); const s = Date.UTC(y, 2, nthSunday(y, 2, 2), 7), e = Date.UTC(y, 10, nthSunday(y, 10, 1), 6); return t >= s && t < e ? -4 : -5; }
+function sessionOn(y, m, d) {
+  const dt = new Date(Date.UTC(y, m, d)); const dow = dt.getUTCDay();
+  if (dow === 0 || dow === 6) return null;
+  const key = dt.toISOString().slice(0, 10);
+  if (HOLIDAYS.has(key)) return null;
+  const off = etOffsetH(Date.UTC(y, m, d, 12)) * 36e5;
+  return [Date.UTC(y, m, d, 9, 30) - off, Date.UTC(y, m, d, HALF_DAYS.has(key) ? 13 : 16) - off];
+}
+function sessionsFrom(t, fn) {
+  const e = new Date(t + etOffsetH(t) * 36e5);
+  for (let i = 0; i < 400; i++) { const s = sessionOn(e.getUTCFullYear(), e.getUTCMonth(), e.getUTCDate() + i); if (s && s[1] > t && fn(s)) return; }
+}
+function addMarketTime(t, ms) { let out = null; sessionsFrom(t, ([o, c]) => { const s = Math.max(o, t), a = c - s; if (ms <= a) { out = s + ms; return true; } ms -= a; return false; }); return out; }
+function nextOpenAfter(t) { let out = null; sessionsFrom(t, ([o]) => { if (o > t) { out = o; return true; } return false; }); return out; }
+
+// Both players are simulated together because penalties move cash from one to the other.
+function simulate(upTo) {
   const c = cfg();
-  let cash = c.startCash;
-  const pos = {};
-  const fills = S.orders.filter((o) => o.player === seat && o.status === "filled" && o.filledAt).sort((a, b) => a.filledAt - b.filledAt);
-  const weeks = [];
-  if (c.startedAt) {
-    for (let k = 0; ; k++) {
-      const ws = c.startedAt + k * WEEK, we = ws + WEEK;
+  const st = {};
+  for (const k of SEATS) st[k] = { cash: c.startCash, pos: {}, weeks: [], penaltyTotal: 0, received: 0, penalties: [], realized: {}, idle: null, breach: null, lastP: c.startCash };
+  const fills = S.orders.filter((o) => o.status === "filled" && o.filledAt && SEATS.includes(o.player)).sort((a, b) => a.filledAt - b.filledAt);
+  // A backdated trade moves positions at its trade date, but for penalties it only counts from when it was logged,
+  // so logging a trade late can't undo a penalty already paid.
+  const late = (o) => num(o.recordedAt) != null && o.recordedAt - o.filledAt > 60e3;
+  const ev = fills.map((o) => ({ t: o.filledAt, o }));
+  for (const o of fills) if (late(o)) ev.push({ t: o.recordedAt, check: o.player });
+  if (c.startedAt) for (const k of SEATS) {
+    const mine = fills.filter((o) => o.player === k);
+    for (let i = 0; ; i++) {
+      const ws = c.startedAt + i * WEEK, we = ws + WEEK;
       if (ws > upTo) break;
-      const ok = fills.some((o) => o.filledAt >= ws && o.filledAt < we && (o.pct || 0) >= c.minWeeklyTradePct - 1e-9);
-      weeks.push({ k, ws, we, ok, closed: we <= upTo });
+      const ok = mine.some((o) => { const t = late(o) ? o.recordedAt : o.filledAt; return t >= ws && t < we && (o.pct || 0) >= c.minWeeklyTradePct - 1e-9; });
+      st[k].weeks.push({ k: i, ws, we, ok, closed: we <= upTo });
+      if (we <= upTo && !ok && S.seats[k]?.uid) ev.push({ t: we, week: i, seat: k });
     }
   }
-  const events = fills.map((o) => ({ t: o.filledAt, o }))
-    .concat(weeks.filter((w) => w.closed && !w.ok).map((w) => ({ t: w.we, pen: c.missedWeekPenalty, w })))
-    .sort((a, b) => a.t - b.t);
-  let penaltyTotal = 0;
-  const realized = {};
-  for (const ev of events) {
-    if (ev.t > upTo) break;
-    if (ev.pen) { cash -= ev.pen; penaltyTotal += ev.pen; continue; }
-    const o = ev.o, id = String(o.conid);
-    const p = pos[id] || (pos[id] = { conid: o.conid, symbol: o.symbol, qty: 0, cost: 0, lastUsd: null });
-    // Signed quantities: a buy adds o.qty (negative = short sale), a sell removes o.qty from a long.
-    const dq = o.side === "buy" ? o.qty : -o.qty;
-    cash -= dq * o.usdPrice;
-    const rz = applyTrade(p, dq, o.usdPrice);
-    if (rz != null) realized[o.id] = rz;
-    p.lastUsd = o.usdPrice;
-    if (Math.abs(p.qty) < 1e-9) delete pos[id];
+  const ruleFrom = c.cashRuleFrom;
+  if (ruleFrom && ruleFrom <= upTo) ev.push({ t: ruleFrom, check: true });
+  ev.sort((a, b) => a.t - b.t);
+  const pay = (from, t, amt, kind, extra) => {
+    const to = oppOf(from);
+    st[from].cash -= amt; st[from].penaltyTotal += amt;
+    if (c.penaltyToOpponent && S.seats[to]?.uid) { st[to].cash += amt; st[to].received += amt; }
+    st[from].penalties.push(Object.assign({ t, amt, kind, from, to: c.penaltyToOpponent ? to : null }, extra || {}));
+  };
+  const assess = (k, t, P) => {
+    const s = st[k];
+    let shorts = 0;
+    for (const p of Object.values(s.pos)) if (p.qty < 0) shorts += -p.qty * p.lastUsd;
+    s.idle = { ratio: P > 0 ? (s.cash - shorts) / P : 0, t, P };
+    if (!ruleFrom || t < ruleFrom) return;
+    const over = s.idle.ratio > c.cashMaxPct + 1e-9;
+    if (over && !s.breach) { const g = addMarketTime(t, c.cashGraceMs); s.breach = { since: t, graceEnd: g, next: g, charged: 0 }; }
+    else if (!over && s.breach) s.breach = null;
+  };
+  let i = 0;
+  for (let guard = 0; guard < 20000; guard++) {
+    let nk = null, nt = Infinity;
+    for (const k of SEATS) { const b = st[k].breach; if (b && b.next != null && b.next <= upTo && b.next < nt) { nt = b.next; nk = k; } }
+    const e = ev[i];
+    if (e && e.t <= upTo && e.t <= nt) {
+      i++;
+      if (e.o) {
+        const o = e.o, s = st[o.player], id = String(o.conid);
+        const p = s.pos[id] || (s.pos[id] = { conid: o.conid, symbol: o.symbol, qty: 0, cost: 0, lastUsd: null });
+        // Signed quantities: a buy adds o.qty (negative = short sale), a sell removes o.qty from a long.
+        const dq = o.side === "buy" ? o.qty : -o.qty;
+        s.cash -= dq * o.usdPrice;
+        const rz = applyTrade(p, dq, o.usdPrice);
+        if (rz != null) s.realized[o.id] = rz;
+        p.lastUsd = o.usdPrice;
+        if (Math.abs(p.qty) < 1e-9) delete s.pos[id];
+        s.lastP = num(o.portfolioAtFill) || s.lastP;
+        if (!late(o)) assess(o.player, e.t, s.lastP);
+      } else if (e.week != null) pay(e.seat, e.t, c.missedWeekPenalty, "week", { week: e.week + 1 });
+      else if (e.check) for (const k of SEATS) { if (e.check === true || e.check === k) assess(k, e.t, st[k].lastP); }
+      continue;
+    }
+    if (nk == null) break;
+    const b = st[nk].breach;
+    pay(nk, nt, c.cashPenalty, "cash", { since: b.since });
+    b.charged++;
+    b.next = nextOpenAfter(nt);
   }
-  return { cash, pos, weeks, penaltyTotal, realized };
+  return st;
 }
+function replay(seat, upTo) { return simulate(upTo)[seat]; }
 // Moves a position by dq shares at px; returns realized P&L on the part that closed, or null if nothing closed.
 function applyTrade(p, dq, px) {
   if (Math.abs(p.qty) < 1e-9 || Math.sign(p.qty) === Math.sign(dq)) { p.cost += dq * px; p.qty += dq; return null; }
@@ -454,6 +550,8 @@ async function fillOneInner(id) {
   const newQty = heldQty + dq;
   if (Math.abs(newQty) > Math.abs(heldQty) + 1e-9) { // exposure grows: apply the limits
     const kind = newQty < 0 ? "short" : "buy";
+    const theirs = replay(oppOf(o.player), Date.now()).pos[String(o.conid)];
+    if (theirs && Math.sign(theirs.qty) === Math.sign(newQty)) return reject(nm(oppOf(o.player)) + " is already " + (theirs.qty < 0 ? "short " : "long ") + o.symbol + ": you can only take the opposite side");
     if (!held && Object.keys(v.pos).length >= c.maxHoldings) return reject("Already in " + c.maxHoldings + " different stocks: close one first");
     const capV = c.maxPositionPct * P;
     if (Math.abs(newQty) * markPx > capV + 0.005) return reject("Over the " + Math.round(c.maxPositionPct * 100) + "% limit: the position can be at most " + usd(capV) + ", max " + kind + " was " + usd(Math.max(0, capV - Math.abs(heldVal))));
@@ -758,11 +856,11 @@ async function renderBoard() {
     lane.append(h("div", { class: "stats" },
       h("div", {}, h("div", { class: "label", text: "Cash" }), h("div", { class: "num", text: usd(v.cash) })),
       h("div", {}, h("div", { class: "label", text: "Invested" }), h("div", { class: "num", text: usd(v.invested) })),
-      h("div", {}, h("div", { class: "label", text: "Penalties" }), h("div", { class: "num" + (v.penaltyTotal ? " down" : ""), text: v.penaltyTotal ? "−" + usd(v.penaltyTotal) : "$0.00" }))));
+      h("div", {}, h("div", { class: "label", text: "Penalties net" }), (() => { const n = (v.received || 0) - v.penaltyTotal; return h("div", { class: "num" + (n < 0 ? " down" : n > 0 ? " up" : ""), text: n === 0 ? "$0.00" : (n > 0 ? "+" : "−") + usd(Math.abs(n)) }); })())));
     if (c.startedAt) {
       const cur = v.weeks[v.weeks.length - 1];
       if (cur && cur.ok) lane.append(h("div", { class: "weekchip done", text: "This week's ≥" + Math.round(c.minWeeklyTradePct * 100) + "% trade is done." }));
-      else if (cur) lane.append(h("div", { class: "weekchip due", text: "Needs one trade of at least " + usd(c.minWeeklyTradePct * v.total) + " by " + day(cur.we) + ", or −" + usd(c.missedWeekPenalty) + "." }));
+      else if (cur) lane.append(h("div", { class: "weekchip due", text: "Needs one trade of at least " + usd(c.minWeeklyTradePct * v.total) + " by " + day(cur.we) + ", or pays " + usd(c.missedWeekPenalty) + " to " + nm(oppOf(k)) + "." }));
     }
     return lane;
   }));
@@ -835,17 +933,110 @@ function renderLog() {
             : h("button", { class: "link", title: "Undo is open for 15 minutes after the fill", onclick: () => { confirmUndo = o.id; renderLog(); setTimeout(() => { if (confirmUndo === o.id) { confirmUndo = null; renderLog(); } }, 8000); }, text: "Undo" })] : null));
     }))));
 }
+function penRules() {
+  const c = cfg(), p = Math.round(c.cashMaxPct * 100), gh = Math.round(c.cashGraceMs / 36e5 * 10) / 10;
+  return [
+    h("div", {}, h("div", { class: "label", text: "Weekly trade" }), "Each 7-day week from the start, make at least one trade worth ", h("b", { text: Math.round(c.minWeeklyTradePct * 100) + "%" }), " of your portfolio. Miss it and you pay ", h("b", { text: usd(c.missedWeekPenalty) }), " to the other player."),
+    h("div", {}, h("div", { class: "label", text: "Idle cash" }), "Keep cash (minus short-sale proceeds) at or below ", h("b", { text: p + "%" }), " of your portfolio, measured right after each trade. If you're over it for more than ", h("b", { text: gh + " US market hours" }), ", you pay ", h("b", { text: usd(c.cashPenalty) }), " to the other player for every US trading day until a trade brings you back under. Nights, weekends and US holidays don't count. Applies from " + day(c.cashRuleFrom) + "."),
+    h("div", {}, h("div", { class: "label", text: "Order limits" }), "Breaking the 25% cap, the 10-stock limit or the no-leverage rule isn't a penalty: the order is simply rejected.")];
+}
+function renderPenalties() {
+  const box = $("pen");
+  if (!box) return;
+  const c = cfg(), now = Date.now(), pct0 = Math.round(c.cashMaxPct * 100);
+  const sim = simulate(now);
+  const seated = SEATS.filter((k) => S.seats[k]?.uid);
+  $("penstatus").replaceChildren(...seated.map((k) => {
+    const s = sim[k], b = s.breach, o = oppOf(k);
+    const v = value(k);
+    let shorts = 0;
+    for (const p of Object.values(v.pos)) if (p.qty < 0) shorts += -p.value;
+    const liveR = v.total > 0 ? (v.cash - shorts) / v.total : 0;
+    const counted = s.idle ? s.idle.ratio : 0;
+    let state;
+    if (!c.cashRuleFrom || now < c.cashRuleFrom) state = h("div", { class: "weekchip " + (counted > c.cashMaxPct ? "due" : "done"), text: "Cash rule starts " + day(c.cashRuleFrom) + ". " + (counted > c.cashMaxPct ? "You're over " + pct0 + "% now: invest before then, or the " + Math.round(c.cashGraceMs / 36e5) + "-hour clock starts at the open." : "Within the limit.") });
+    else if (!b) state = h("div", { class: "weekchip done", text: "Within the " + pct0 + "% cash limit." });
+    else if (b.graceEnd > now) state = h("div", { class: "weekchip due", text: "Over " + pct0 + "% cash since " + day(b.since) + ". Trade by " + day(b.graceEnd) + " or start paying " + usd(c.cashPenalty) + " a market day to " + nm(o) + "." });
+    else state = h("div", { class: "weekchip due", style: "color:var(--down)", text: "Paying " + usd(c.cashPenalty) + " per market day to " + nm(o) + " (" + b.charged + " so far). Next charge " + (b.next ? day(b.next) : "—") + " unless a trade brings cash under " + pct0 + "%." });
+    const cur = s.weeks[s.weeks.length - 1];
+    const wk = cur ? h("div", { class: "weekchip " + (cur.ok ? "done" : "due"), text: cur.ok ? "This week's trade is done." : "Needs a trade of at least " + usd(c.minWeeklyTradePct * v.total) + " by " + day(cur.we) + ", or pays " + usd(c.missedWeekPenalty) + " to " + nm(o) + "." }) : null;
+    return h("div", { class: "panel" },
+      h("h2", {}, h("span", { class: "sw", style: "background:var(--" + k + ")" }), nm(k)),
+      h("div", { class: "stats" },
+        h("div", {}, h("div", { class: "label", text: "Idle cash at last trade" }), h("div", { class: "num" + (counted > c.cashMaxPct ? " down" : ""), text: (counted * 100).toFixed(1) + "%" })),
+        h("div", {}, h("div", { class: "label", text: "Idle cash now" }), h("div", { class: "num", text: (liveR * 100).toFixed(1) + "% · " + usd(v.cash - shorts) })),
+        h("div", {}, h("div", { class: "label", text: "Paid / received" }), h("div", { class: "num" }, h("span", { class: s.penaltyTotal ? "down" : "", text: "−" + usd(s.penaltyTotal) }), " / ", h("span", { class: s.received ? "up" : "", text: "+" + usd(s.received) })))),
+      state, wk);
+  }));
+  const all = seated.flatMap((k) => sim[k].penalties).sort((a, b) => b.t - a.t);
+  if (seated.length === 2) {
+    const net = sim.p1.penaltyTotal - sim.p2.penaltyTotal;
+    $("pennet").textContent = net === 0 ? "All square" : nm(net > 0 ? "p1" : "p2") + " has paid " + nm(net > 0 ? "p2" : "p1") + " " + usd(Math.abs(net)) + " net";
+  }
+  if (!all.length) { box.replaceChildren(h("div", { class: "empty", text: "No penalties yet." })); return; }
+  box.replaceChildren(h("table", {}, h("thead", {}, h("tr", {}, ["When", "Paid by", "To", "Reason", "Amount"].map((x, i) => h("th", { class: i === 4 ? "n" : null, text: x })))),
+    h("tbody", {}, all.map((p) => h("tr", {},
+      h("td", { class: "muted", text: dt(p.t) }),
+      h("td", {}, h("span", { class: "sw", style: "background:var(--" + p.from + ")" }), nm(p.from)),
+      h("td", {}, p.to ? [h("span", { class: "sw", style: "background:var(--" + p.to + ")" }), nm(p.to)] : "—"),
+      h("td", { text: p.kind === "week" ? "Missed the week " + p.week + " trade" : "Cash over " + pct0 + "% since " + dt(p.since) }),
+      h("td", { class: "n down", text: usd(p.amt) }))))));
+}
+function renderNews() {
+  const box = $("news");
+  if (!box) return;
+  $("newsfilters").replaceChildren(...[["all", "Everyone"], ["p1", nm("p1")], ["p2", nm("p2")]].map(([v, label]) =>
+    h("button", { class: "chip", "aria-pressed": String(NF.who === v), onclick: () => { NF.who = v; renderNews(); }, text: label })));
+  const held = {};
+  for (const k of SEATS) {
+    if (!S.seats[k]?.uid) continue;
+    const v = value(k);
+    for (const p of Object.values(v.pos)) {
+      const sym = String(p.symbol || "").toUpperCase();
+      if (!sym) continue;
+      const e = held[sym] || (held[sym] = { sym, conid: p.conid, total: 0, by: {} });
+      e.total += Math.abs(p.value || 0);
+      e.by[k] = { qty: p.qty, w: v.total > 0 ? p.value / v.total : 0 };
+    }
+  }
+  const list = Object.values(held).filter((e) => NF.who === "all" || e.by[NF.who]).sort((a, b) => b.total - a.total);
+  const ups = Object.values(NEWS).map((n) => num(n.updatedAt)).filter(Boolean);
+  $("newsupd").textContent = ups.length ? "Updated " + dt(Math.max(...ups)) : "";
+  if (!list.length) { box.replaceChildren(h("div", { class: "empty", text: NF.who === "all" ? "Nobody holds anything yet." : nm(NF.who) + " holds nothing yet." })); return; }
+  box.replaceChildren(...list.map((e) => {
+    const n = NEWS[e.sym];
+    const inst = S.inst[String(e.conid)] || {};
+    const card = h("article", { class: "ncard" },
+      h("div", { class: "nh" },
+        h("div", {}, h("b", { class: "mono", style: "font-size:17px", text: e.sym }), " ", h("span", { class: "muted", text: n?.name || inst.desc || "" })),
+        h("div", { class: "holders" }, SEATS.filter((k) => e.by[k]).map((k) => h("span", { class: "who-chip", style: "color:var(--" + k + ");background:var(--" + k + "-soft)",
+          text: nm(k) + (e.by[k].qty < 0 ? " short " : " ") + (Math.abs(e.by[k].w) * 100).toFixed(0) + "%" })))));
+    if (n?.next) card.append(h("div", { class: "next", text: "Next: " + n.next }));
+    const items = Array.isArray(n?.items) ? n.items : [];
+    if (!items.length) card.append(h("div", { class: "muted", style: "font-size:14px", text: "No news gathered yet for this stock. Ask Claude to refresh the news tab." }));
+    for (const it of items) {
+      const url = typeof it.url === "string" && it.url.startsWith("https://") ? it.url : null;
+      card.append(h("div", { class: "nitem" },
+        h("div", { class: "nd", text: String(it.date || "") }),
+        h("div", { class: "nt", text: String(it.title || "") }),
+        it.summary ? h("p", { text: String(it.summary) }) : null,
+        url ? h("a", { href: url, target: "_blank", rel: "noopener noreferrer", text: String(it.source || "Source") + " ↗" }) : (it.source ? h("span", { class: "muted", style: "font-size:12.5px", text: String(it.source) }) : null)));
+    }
+    return card;
+  }));
+}
 function renderRules() {
   const c = cfg();
   $("rules").replaceChildren(
     h("div", {}, h("div", { class: "label", text: "Starting cash" }), h("b", { text: usd(c.startCash) }), " each. Everything is counted and shown in USD. Global stocks and ETFs, long or short, fractional shares, no fees. Cash earns no interest."),
+    h("div", {}, h("div", { class: "label", text: "Exclusive picks" }), "You can't buy a stock your opponent is long, or short one they're short. Taking the opposite side is allowed. Positions you both held before this rule stay, but neither of you can add to them."),
     h("div", {}, h("div", { class: "label", text: "Diversification" }), "At most ", h("b", { text: String(c.maxHoldings) }), " different stocks at once, longs and shorts together."),
     h("div", {}, h("div", { class: "label", text: "Shorting" }), "Sell more shares than you hold to go short; buy back to cover. The 25% cap applies to shorts. No leverage: longs plus shorts can't exceed portfolio value. No borrow fees."),
     h("div", {}, h("div", { class: "label", text: "Position cap" }), "A buy can't take one stock above ", h("b", { text: Math.round(c.maxPositionPct * 100) + "%" }), " of your portfolio value at that moment. It can drift higher afterwards."),
-    h("div", {}, h("div", { class: "label", text: "Weekly trade" }), "Each 7-day week from the start, make at least one buy or sell worth ", h("b", { text: Math.round(c.minWeeklyTradePct * 100) + "%" }), " of your portfolio. Miss it and ", h("b", { text: usd(c.missedWeekPenalty) }), " comes out of your cash."),
+    ...penRules(),
     h("div", {}, h("div", { class: "label", text: "Scoring" }), "Total value in USD: cash plus holdings at the latest IBKR price and FX rate. Highest value leads."),
     h("div", {}, h("div", { class: "label", text: "Mistakes" }), "Cancel a pending order anytime. Undo a filled order within ", h("b", { text: "15 min" }), " of logging it. Undone trades stay visible on the order list."),
-    h("div", {}, h("div", { class: "label", text: "Price and date" }), "Orders fill at the live quote by default. You can type your own price per share and an earlier date to log a trade made elsewhere; those fills are marked MANUAL on the order list. Limits are checked at today's price, and FX is today's rate."));
+    h("div", {}, h("div", { class: "label", text: "Price and date" }), "Orders fill at the live quote by default. You can type your own price per share and an earlier date to log a trade made elsewhere; those fills are marked MANUAL on the order list. Limits are checked at today's price, and FX is today's rate. For penalties, a backdated trade counts from when it was logged, not its trade date."));
 }
 function renderTicket() {
   const box = $("ticket");
@@ -892,6 +1083,7 @@ function renderTicket() {
     const cur = pos && usdPx ? Math.abs(pos.qty * usdPx) : 0;
     const otherGross = v.gross - (pos ? Math.abs(pos.value) : 0);
     const maxBuy = Math.max(0, Math.min(v.total - otherGross - cur, c.maxPositionPct * v.total - cur));
+    const theirs = inst.conid ? replay(oppOf(seat), Date.now()).pos[String(inst.conid)] : null;
     const ccySel = inst.conid && !known
       ? h("select", { id: "ccy", onchange: (e) => { T.sel = Object.assign({}, T.sel, { ccy: e.target.value }); T.quote = null; renderTicket(); loadQuote(); } },
           CCY_LIST.map((x) => { const o = h("option", { value: x, text: x }); if (x === inst.ccy) o.selected = true; return o; }))
@@ -915,6 +1107,7 @@ function renderTicket() {
         h("div", { class: "field" }, h("label", { class: "label", for: "odt", text: "Date" }),
           h("input", { id: "odt", type: "datetime-local", max: localInput(Date.now()), oninput: (e) => { T.dtEdited = e.target.value !== ""; } }))),
       h("div", { id: "bprev", class: "muted mono", style: "font-size:13px;min-height:1.2em" }),
+      theirs ? h("div", { class: "weekchip due", text: nm(oppOf(seat)) + " is " + (theirs.qty < 0 ? "short" : "long") + " " + inst.symbol + ", so you can only " + (theirs.qty < 0 ? "buy it (long)" : "sell it short") + "." }) : null,
       h("div", { class: "muted", style: "font-size:13px", text: (pos ? (pos.qty < 0 ? "You're short " + qtyFmt(-pos.qty) + " (" + usd(-pos.value) + "). Buy to cover. " : "You hold " + qtyFmt(pos.qty) + " (" + usd(pos.value) + "). ") : "You don't hold this. ")
         + ((!pos && Object.keys(v.pos).length >= c.maxHoldings) ? "You're already in " + c.maxHoldings + " different stocks. Close one to open a new one." : usdPx ? "Max " + usd(maxBuy) + " more " + (pos && pos.qty < 0 ? "short" : "long") + " (" + Math.round(c.maxPositionPct * 100) + "% cap, no leverage). " : "Limits are checked at fill. ")
         + "Selling more than you hold goes short. Price and date default to the live quote and now; change them to log a trade made elsewhere." }),
@@ -975,12 +1168,12 @@ async function loadQuote() {
 let rafPending = false;
 function renderAll() {
   if (rafPending) return; rafPending = true;
-  requestAnimationFrame(() => { rafPending = false; renderStatus(); renderBoard(); renderChart(); renderHoldings(); renderLog(); renderRules(); renderTicket(); });
+  requestAnimationFrame(() => { rafPending = false; renderStatus(); renderBoard(); renderChart(); renderHoldings(); renderLog(); renderRules(); renderTicket(); renderNews(); renderPenalties(); });
 }
 
 function route() {
-  const v = location.hash === "#orders" ? "orders" : "standings";
-  for (const x of ["standings", "orders"]) { $("view-" + x).hidden = x !== v; $("tab-" + x).setAttribute("aria-selected", String(x === v)); }
+  const v = { "#orders": "orders", "#news": "news", "#penalties": "penalties" }[location.hash] || "standings";
+  for (const x of ["standings", "orders", "news", "penalties"]) { $("view-" + x).hidden = x !== v; $("tab-" + x).setAttribute("aria-selected", String(x === v)); }
   if (v === "standings" && typeof renderChart === "function") requestAnimationFrame(renderChart);
 }
 window.addEventListener("hashchange", route);
@@ -1009,6 +1202,7 @@ async function boot() {
   db.collection("quotes").onSnapshot((s) => { S.quotes = {}; for (const d of s.docs) S.quotes[d.id] = d.data(); renderAll(); }, fail);
   db.collection("fx").onSnapshot((s) => { S.fx = {}; for (const d of s.docs) S.fx[d.id] = d.data(); }, fail);
   db.collection("history").onSnapshot((s) => { for (const d of s.docs) S_HIST[d.id] = d.data(); renderChart(); }, fail);
+  db.collection("news").onSnapshot((s) => { NEWS = {}; for (const d of s.docs) NEWS[String(d.id).toUpperCase()] = d.data(); renderNews(); }, (e) => console.warn("news", e));
   db.collection("instruments").onSnapshot((s) => { S.inst = {}; for (const d of s.docs) S.inst[d.id] = d.data(); renderAll(); }, fail);
   await initIbkr();
   renderAll();
