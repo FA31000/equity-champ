@@ -79,6 +79,9 @@ button.link { background: none; border: none; padding: 0; color: var(--muted); t
 .sel .px { font-family: var(--f-mono); font-size: 20px; font-weight: 600 }
 .sides { display: grid; grid-template-columns: 1fr 1fr; gap: 14px }
 .side { display: grid; gap: 8px; align-content: start; min-width: 0 }
+.ofields { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px }
+.ofields input { width: 100% }
+.tag-m { font-size: 11px; font-weight: 600; letter-spacing: .04em; color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; margin-left: 6px }
 .msg { font-size: 14px; padding: 10px 12px; border-radius: 8px; background: var(--sunk) }
 .msg.err { color: var(--down) } .msg.ok { color: var(--up) }
 
@@ -149,7 +152,7 @@ tr.voided td:last-child { text-decoration: none }
   <section class="panel" aria-label="Rules">
     <h2>Rules</h2>
     <div class="rules" id="rules"></div>
-    <p class="muted" style="margin:0;font-size:13px">Prices come from Interactive Brokers at fill time and are converted to USD at the live FX rate. Every order fills at the next live quote; orders placed while a market is closed wait for the open. Players without IBKR connected can still place orders: they fill when a player with IBKR has the page open.</p>
+    <p class="muted" style="margin:0;font-size:13px">Prices come from Interactive Brokers at fill time and are converted to USD at the live FX rate. An order without a typed price fills at the next live quote; while a market is closed it waits for the open. An order with a typed price fills right away at that price. Players without IBKR connected can still place orders: they fill when a player with IBKR has the page open.</p>
   </section>
   </div>
 
@@ -419,38 +422,47 @@ async function fillOneInner(id) {
   const conids = [...new Set([String(o.conid), ...Object.keys(before.pos)])];
   const fresh = await refreshQuotes(conids, inst);
   const q = fresh[String(o.conid)];
-  if (!q) { if (o.wait !== "no quote") await ref.update({ wait: "no quote" }); return; }
-  if (q.closed) { if (o.wait !== "market closed") await ref.update({ wait: "market closed" }); return; }
+  // A price typed by the player (in the quote currency) overrides the live quote; the trade date can be backdated.
+  const manualPx = num(o.px);
+  const now = Date.now();
+  const tradeAt = num(o.tradeAt) || now;
+  if (tradeAt > now + 5 * 60e3) return reject("The trade date is in the future");
+  if (tradeAt < c.startedAt) return reject("The trade date is before the game started (" + dt(c.startedAt) + ")");
+  if (manualPx != null && !(manualPx > 0)) return reject("Price per share must be above zero");
+  if (manualPx == null) {
+    if (!q) { if (o.wait !== "no quote") await ref.update({ wait: "no quote" }); return; }
+    if (q.closed) { if (o.wait !== "market closed") await ref.update({ wait: "market closed" }); return; }
+  }
+  const usdPer = q?.usdPer ?? (await fxRates([inst.ccy]))[major(inst.ccy)] / minorDiv(inst.ccy);
+  const price = manualPx ?? q.price, usdPrice = price * usdPer;
+  const markPx = q?.usdPrice ?? usdPrice; // limits are checked at today's price
   const v = value(o.player, Object.assign({}, S.quotes, fresh));
   const P = v.total;
   if (!(P > 0)) return reject("Portfolio value is not positive");
   const held = v.pos[String(o.conid)];
-  const heldQty = held?.qty || 0, heldVal = held ? heldQty * q.usdPrice : 0;
-  let qty, amt;
+  const heldQty = held?.qty || 0, heldVal = held ? heldQty * markPx : 0;
+  // qty is stored positive; side gives the direction. Legacy buys may carry a negative qty (old-style short).
+  let qty;
   if (o.side === "buy") {
-    const bq = num(o.buyQty);
-    amt = bq ? bq * q.usdPrice : num(o.usdAmount);
-    if (!amt) return reject("Amount can't be zero");
-    qty = bq || amt / q.usdPrice;
-    const newQty = heldQty + qty;
-    if (Math.abs(newQty) > Math.abs(heldQty) + 1e-9) { // exposure grows: apply the limits
-      const kind = newQty < 0 ? "short" : "buy";
-      if (!held && Object.keys(v.pos).length >= c.maxHoldings) return reject("Already in " + c.maxHoldings + " different stocks: close one first");
-      const capV = c.maxPositionPct * P;
-      if (Math.abs(newQty) * q.usdPrice > capV + 0.005) return reject("Over the " + Math.round(c.maxPositionPct * 100) + "% limit: the position can be at most " + usd(capV) + ", max " + kind + " was " + usd(Math.max(0, capV - Math.abs(heldVal))));
-      const grossAfter = v.gross - Math.abs(heldVal) + Math.abs(newQty) * q.usdPrice;
-      if (grossAfter > P + 0.005) return reject("No leverage: longs plus shorts can't exceed your portfolio value. Max " + kind + " was " + usd(Math.max(0, P - (v.gross - Math.abs(heldVal)) - Math.abs(heldVal))));
-    }
-  } else {
-    qty = o.sellAll ? heldQty : num(o.qty);
-    if (heldQty <= 0) return reject(heldQty < 0 ? "You're short " + o.symbol + ": buy to cover instead" : "You don't hold " + o.symbol);
-    if (!(qty > 0)) return reject("Quantity must be above zero");
-    if (qty > heldQty + 1e-9) return reject("You hold only " + qtyFmt(heldQty) + " " + o.symbol);
-    amt = qty * q.usdPrice;
+    const bq = num(o.buyQty), ua = num(o.usdAmount);
+    qty = num(o.qty) ?? bq ?? (ua ? ua / usdPrice : null);
+  } else qty = o.sellAll ? heldQty : num(o.qty);
+  if (!qty) return reject("Number of shares can't be zero");
+  if (o.side === "sell" && !(qty > 0)) return reject("Number of shares must be above zero");
+  const dq = o.side === "buy" ? qty : -qty;
+  const amt = qty * usdPrice;
+  const newQty = heldQty + dq;
+  if (Math.abs(newQty) > Math.abs(heldQty) + 1e-9) { // exposure grows: apply the limits
+    const kind = newQty < 0 ? "short" : "buy";
+    if (!held && Object.keys(v.pos).length >= c.maxHoldings) return reject("Already in " + c.maxHoldings + " different stocks: close one first");
+    const capV = c.maxPositionPct * P;
+    if (Math.abs(newQty) * markPx > capV + 0.005) return reject("Over the " + Math.round(c.maxPositionPct * 100) + "% limit: the position can be at most " + usd(capV) + ", max " + kind + " was " + usd(Math.max(0, capV - Math.abs(heldVal))));
+    const grossAfter = v.gross - Math.abs(heldVal) + Math.abs(newQty) * markPx;
+    if (grossAfter > P + 0.005) return reject("No leverage: longs plus shorts can't exceed your portfolio value. Max " + kind + " was " + usd(Math.max(0, P - (v.gross - Math.abs(heldVal)) - Math.abs(heldVal))));
   }
-  await ref.update({ status: "filled", filledAt: Date.now(), qty, price: q.price, ccy: inst.ccy, usdPer: q.usdPer, usdPrice: q.usdPrice,
-    usdValue: amt, pct: Math.abs(amt) / P, portfolioAtFill: P, wait: { __delete__: true } }).catch(() =>
-    ref.update({ status: "filled", filledAt: Date.now(), qty, price: q.price, ccy: inst.ccy, usdPer: q.usdPer, usdPrice: q.usdPrice, usdValue: amt, pct: Math.abs(amt) / P, portfolioAtFill: P, wait: null }));
+  const fill = { status: "filled", filledAt: tradeAt, recordedAt: now, qty, price, ccy: inst.ccy, usdPer, usdPrice,
+    usdValue: amt, pct: Math.abs(amt) / P, portfolioAtFill: P, short: dq < 0 && heldQty < 1e-9, posAfter: newQty, manual: manualPx != null || tradeAt < now - 60e3 };
+  await ref.update(Object.assign({}, fill, { wait: { __delete__: true } })).catch(() => ref.update(Object.assign({}, fill, { wait: null })));
 }
 function canWrite() { return !!db && S.canWrite !== false; }
 
@@ -462,16 +474,21 @@ async function placeOrder(side) {
   const o = { player: seat, uid: S.me, side, status: "pending", createdAt: Date.now() };
   if (inst.conid) Object.assign(o, { conid: inst.conid, symbol: inst.symbol, desc: inst.desc, exchange: inst.exchange, country: inst.country, ccy: inst.ccy });
   else Object.assign(o, { symbol: inst.symbol, lookupSymbol: inst.symbol, lookupExchange: inst.exchange || "" });
-  if (side === "buy") {
-    const amt = num($("amt")?.value);
-    const inShares = $("bunit")?.value === "shares";
-    if (!amt) return setMsg(inShares ? "Enter how many shares to buy, or a negative number to short." : "Enter a dollar amount to buy, or a negative amount to short.", "err");
-    if (inShares) o.buyQty = amt; else o.usdAmount = Math.round(amt * 100) / 100;
-  } else {
-    const all = $("sellall")?.checked;
-    const q = num($("sqty")?.value);
-    if (!all && !(q > 0)) return setMsg("Enter a quantity, or tick Sell all.", "err");
-    if (all) o.sellAll = true; else o.qty = q;
+  const n = num($("oqty")?.value);
+  if (!(n > 0)) return setMsg("Enter the number of shares.", "err");
+  o.qty = n;
+  // Price and date are sent only when the player changed them; otherwise the order fills at the live quote, now.
+  if (T.pxEdited) {
+    const px = num($("opx")?.value);
+    if (!(px > 0)) return setMsg("Enter a price per share above zero, or clear it to use the live price.", "err");
+    o.px = px;
+  }
+  if (T.dtEdited) {
+    const t = Date.parse($("odt")?.value || "");
+    if (!isFinite(t)) return setMsg("Enter a valid date and time, or clear it to use now.", "err");
+    if (t > Date.now() + 5 * 60e3) return setMsg("The trade date can't be in the future.", "err");
+    if (t < cfg().startedAt) return setMsg("The trade date can't be before the game started (" + dt(cfg().startedAt) + ").", "err");
+    o.tradeAt = t;
   }
   T.busy = true; renderTicket();
   try {
@@ -481,7 +498,12 @@ async function placeOrder(side) {
       setMsg("Order sent. Filling at the live price…");
       await fillOne(ref.id);
       const d = (await ref.get()).data() || {};
-      if (d.status === "filled") setMsg((side === "buy" ? "Bought " : "Sold ") + qtyFmt(d.qty) + " " + d.symbol + " at " + usd(d.usdPrice) + " (" + usd(d.usdValue) + " total).", "ok");
+      if (d.status === "filled") {
+        T.pxEdited = T.dtEdited = false;
+        for (const id of ["oqty", "opx", "odt"]) if ($(id)) $(id).value = "";
+        setMsg((side === "buy" ? "Bought " : d.short ? "Sold short " : "Sold ") + qtyFmt(d.qty) + " " + d.symbol + " at " + usd(d.usdPrice) + " (" + usd(d.usdValue) + " total)" + (d.filledAt < Date.now() - 60e3 ? ", dated " + dt(d.filledAt) : "") + "."
+          + (d.posAfter < -1e-9 && !d.short ? " You're now short " + qtyFmt(-d.posAfter) + "." : ""), "ok");
+      }
       else if (d.status === "rejected") setMsg("Rejected: " + d.reason, "err");
       else setMsg("Queued: " + (d.wait === "market closed" ? "the market is closed, so it fills at the next open." : "waiting for a live price."));
     } else setMsg("Order queued. It fills at the live price the next time a player with IBKR opens the page.");
@@ -784,20 +806,22 @@ function renderLog() {
       now = num(S.quotes[String(o.conid)]?.usdPrice);
       if (o.side === "buy" && now != null) { g = (now - o.usdPrice) * o.qty; gp = Math.sign(o.qty) * (now / o.usdPrice - 1); }
       else if (o.side === "sell" && rz[o.id] != null) { g = rz[o.id]; const basis = o.usdValue - g; gp = basis > 0 ? g / basis : null; }
+      else if (o.side === "sell" && now != null) { g = (o.usdPrice - now) * o.qty; gp = 1 - now / o.usdPrice; }
     }
     const cls = g == null ? "n" : "n " + (g >= 0 ? "up" : "down");
     return [h("td", { class: "n", text: now != null ? usd(now) : "—" }),
-      h("td", { class: cls, title: o.side === "sell" ? "Realized vs. average cost" : "Unrealized on this lot", text: g == null ? "—" : (g >= 0 ? "+" : "−") + usd(Math.abs(g)) }),
+      h("td", { class: cls, title: o.side === "sell" && rz[o.id] != null ? "Realized vs. average cost" : "Unrealized on this lot", text: g == null ? "—" : (g >= 0 ? "+" : "−") + usd(Math.abs(g)) }),
       h("td", { class: cls, text: gp == null ? "—" : pct(gp) })];
   };
   box.replaceChildren(h("table", {}, h("thead", {}, h("tr", {}, ["Time", "Player", "Side", "Stock", "Qty", "Paid (USD)", "Value (USD)", "Now (USD)", "Gain", "Gain %", "% of book", "Status"].map((x, i) => h("th", { class: i >= 4 && i <= 10 ? "n" : null, text: x })))),
     h("tbody", {}, list.map((o) => {
       const status = o.status === "pending" ? (o.wait === "market closed" ? "Pending · market closed" : "Pending") : o.status === "rejected" ? "Rejected · " + (o.reason || "") : o.status === "cancelled" ? "Cancelled" : o.status === "voided" ? "Undone " + dt(o.decidedAt) : "Filled";
-      const canUndo = o.status === "filled" && o.player === me && Date.now() - o.filledAt < UNDO_MS;
+      const canUndo = o.status === "filled" && o.player === me && Date.now() - (o.recordedAt || o.filledAt) < UNDO_MS;
       return h("tr", { class: o.status === "voided" ? "voided" : null },
-        h("td", { class: "muted", text: dt(o.filledAt || o.createdAt) }),
+        h("td", { class: "muted" }, dt(o.filledAt || o.createdAt), o.manual ? h("span", { class: "tag-m", title: "Price or date entered by the player" + (o.recordedAt ? ", logged " + dt(o.recordedAt) : ""), text: "MANUAL" }) : null),
         h("td", {}, h("span", { class: "sw", style: "background:var(--" + (o.player === "p2" ? "p2" : "p1") + ")" }), nm(o.player === "p2" ? "p2" : "p1")),
-        h("td", { class: o.side === "buy" && !(o.qty < 0 || o.usdAmount < 0 || o.buyQty < 0) ? "side-b" : "side-s", text: o.side === "buy" ? ((o.qty < 0 || o.usdAmount < 0 || o.buyQty < 0) ? "SHORT" : "BUY") : "SELL" }),
+        (() => { const oldShort = o.side === "buy" && (o.qty < 0 || o.usdAmount < 0 || o.buyQty < 0);
+          return h("td", { class: o.side === "buy" && !oldShort ? "side-b" : "side-s", text: oldShort || (o.side === "sell" && o.short) ? "SHORT" : o.side === "buy" ? "BUY" : "SELL" }); })(),
         h("td", {}, h("b", { class: "mono", text: o.symbol || o.lookupSymbol || "?" }), " ", h("span", { class: "muted", text: o.exchange || o.lookupExchange || "" })),
         h("td", { class: "n", text: o.status === "filled" ? qtyFmt(o.qty) : o.sellAll ? "all" : o.buyQty ? qtyFmt(o.buyQty) : o.qty ? qtyFmt(o.qty) : "—" }),
         h("td", { class: "n", text: o.usdPrice != null ? usd(o.usdPrice) : "—" }),
@@ -814,13 +838,14 @@ function renderLog() {
 function renderRules() {
   const c = cfg();
   $("rules").replaceChildren(
-    h("div", {}, h("div", { class: "label", text: "Starting cash" }), h("b", { text: usd(c.startCash) }), " each. Everything is counted and shown in USD. Global stocks and ETFs, long only, fractional shares, no fees. Cash earns no interest."),
+    h("div", {}, h("div", { class: "label", text: "Starting cash" }), h("b", { text: usd(c.startCash) }), " each. Everything is counted and shown in USD. Global stocks and ETFs, long or short, fractional shares, no fees. Cash earns no interest."),
     h("div", {}, h("div", { class: "label", text: "Diversification" }), "At most ", h("b", { text: String(c.maxHoldings) }), " different stocks at once, longs and shorts together."),
-    h("div", {}, h("div", { class: "label", text: "Shorting" }), "Enter a negative amount in Buy to short; buy back to cover. The 25% cap applies to shorts. No leverage: longs plus shorts can't exceed portfolio value. No borrow fees."),
+    h("div", {}, h("div", { class: "label", text: "Shorting" }), "Sell more shares than you hold to go short; buy back to cover. The 25% cap applies to shorts. No leverage: longs plus shorts can't exceed portfolio value. No borrow fees."),
     h("div", {}, h("div", { class: "label", text: "Position cap" }), "A buy can't take one stock above ", h("b", { text: Math.round(c.maxPositionPct * 100) + "%" }), " of your portfolio value at that moment. It can drift higher afterwards."),
     h("div", {}, h("div", { class: "label", text: "Weekly trade" }), "Each 7-day week from the start, make at least one buy or sell worth ", h("b", { text: Math.round(c.minWeeklyTradePct * 100) + "%" }), " of your portfolio. Miss it and ", h("b", { text: usd(c.missedWeekPenalty) }), " comes out of your cash."),
     h("div", {}, h("div", { class: "label", text: "Scoring" }), "Total value in USD: cash plus holdings at the latest IBKR price and FX rate. Highest value leads."),
-    h("div", {}, h("div", { class: "label", text: "Mistakes" }), "Cancel a pending order anytime. Undo a filled order within ", h("b", { text: "15 min" }), ". Undone trades stay visible on the order list."));
+    h("div", {}, h("div", { class: "label", text: "Mistakes" }), "Cancel a pending order anytime. Undo a filled order within ", h("b", { text: "15 min" }), " of logging it. Undone trades stay visible on the order list."),
+    h("div", {}, h("div", { class: "label", text: "Price and date" }), "Orders fill at the live quote by default. You can type your own price per share and an earlier date to log a trade made elsewhere; those fills are marked MANUAL on the order list. Limits are checked at today's price, and FX is today's rate."));
 }
 function renderTicket() {
   const box = $("ticket");
@@ -881,39 +906,49 @@ function renderTicket() {
       inst.conid ? h("div", { class: "row" }, h("span", { class: "label", text: "Quote currency" }),
         ccySel || h("span", { class: "mono", text: inst.ccy }),
         ccySel ? h("span", { class: "muted", style: "font-size:13px", text: "Guessed from the listing. London quotes are usually GBX (pence); some LSE ETFs trade in USD. Locked after the first trade." }) : null) : null,
-      h("div", { class: "sides" },
-        h("div", { class: "side" }, h("label", { class: "label", for: "amt", text: "Buy" }),
-          h("div", { class: "row" }, h("input", { id: "amt", type: "number", step: "any", inputmode: "text", placeholder: "Amount (negative = short)", style: "flex:1 1 100px", oninput: buyPreview }),
-            h("select", { id: "bunit", "aria-label": "Buy in", onchange: buyPreview }, h("option", { value: "usd", text: "USD" }), h("option", { value: "shares", text: "shares" }))),
-          h("div", { id: "bprev", class: "muted mono", style: "font-size:13px;min-height:1.2em" }),
-          h("div", { class: "muted", style: "font-size:13px", text: (!pos && Object.keys(v.pos).length >= c.maxHoldings) ? "You're already in " + c.maxHoldings + " different stocks. Close one to open a new one." : (usdPx ? "Max " + usd(maxBuy) + " more " + (pos && pos.qty < 0 ? "short" : "long") + " (" + Math.round(c.maxPositionPct * 100) + "% cap, no leverage). " : "Limits are checked at fill. ") + "A negative amount sells short." }),
-          h("button", { class: "buy", disabled: T.busy, onclick: () => placeOrder("buy"), text: "Buy " + inst.symbol })),
-        h("div", { class: "side" }, h("label", { class: "label", for: "sqty", text: "Sell, in shares" }),
-          h("div", { class: "row" }, h("input", { id: "sqty", type: "number", min: "0", step: "any", inputmode: "decimal", placeholder: pos ? qtyFmt(pos.qty) : "0", style: "flex:1 1 100px" }),
-            h("label", { style: "display:flex;gap:6px;align-items:center" }, h("input", { id: "sellall", type: "checkbox" }), "Sell all")),
-          h("div", { class: "muted", style: "font-size:13px", text: pos ? (pos.qty < 0 ? "You're short " + qtyFmt(-pos.qty) + " (" + usd(-pos.value) + "). Buy to cover." : "You hold " + qtyFmt(pos.qty) + " (" + usd(pos.value) + ").") : "You don't hold this." }),
-          h("button", { class: "sell", disabled: T.busy || (inst.conid && !(pos && pos.qty > 0)), onclick: () => placeOrder("sell"), text: "Sell " + inst.symbol }))),
+      h("div", { class: "ofields" },
+        h("div", { class: "field" }, h("label", { class: "label", for: "oqty", text: "Number of shares" }),
+          h("div", { class: "row", style: "flex-wrap:nowrap" }, h("input", { id: "oqty", type: "number", min: "0", step: "any", inputmode: "decimal", placeholder: "0", style: "flex:1 1 80px", oninput: buyPreview }),
+            pos ? h("button", { class: "link", title: pos.qty < 0 ? "Fill in the shares needed to cover" : "Fill in your whole holding", onclick: () => { $("oqty").value = String(Math.abs(pos.qty)); buyPreview(); }, text: "All" }) : null)),
+        h("div", { class: "field" }, h("label", { class: "label", for: "opx", text: "Price per share" + (inst.ccy ? " (" + inst.ccy + ")" : "") }),
+          h("input", { id: "opx", type: "number", min: "0", step: "any", inputmode: "decimal", placeholder: inst.conid ? "Live price" : "Live price at fill", oninput: (e) => { T.pxEdited = e.target.value !== ""; buyPreview(); } })),
+        h("div", { class: "field" }, h("label", { class: "label", for: "odt", text: "Date" }),
+          h("input", { id: "odt", type: "datetime-local", max: localInput(Date.now()), oninput: (e) => { T.dtEdited = e.target.value !== ""; } }))),
+      h("div", { id: "bprev", class: "muted mono", style: "font-size:13px;min-height:1.2em" }),
+      h("div", { class: "muted", style: "font-size:13px", text: (pos ? (pos.qty < 0 ? "You're short " + qtyFmt(-pos.qty) + " (" + usd(-pos.value) + "). Buy to cover. " : "You hold " + qtyFmt(pos.qty) + " (" + usd(pos.value) + "). ") : "You don't hold this. ")
+        + ((!pos && Object.keys(v.pos).length >= c.maxHoldings) ? "You're already in " + c.maxHoldings + " different stocks. Close one to open a new one." : usdPx ? "Max " + usd(maxBuy) + " more " + (pos && pos.qty < 0 ? "short" : "long") + " (" + Math.round(c.maxPositionPct * 100) + "% cap, no leverage). " : "Limits are checked at fill. ")
+        + "Selling more than you hold goes short. Price and date default to the live quote and now; change them to log a trade made elsewhere." }),
+      h("div", { class: "row" },
+        h("button", { class: "buy", disabled: T.busy, onclick: () => placeOrder("buy"), text: "Buy " + inst.symbol }),
+        h("button", { class: "sell", disabled: T.busy, onclick: () => placeOrder("sell"), text: "Sell " + inst.symbol })),
       h("div", {}, h("button", { class: "link", onclick: () => { T.sel = null; T.quote = null; T.msg = null; renderTicket(); }, text: "Pick a different stock" }))));
   }
   if (S.ibkr === "ready" && !T.manual && !T.sel) kids.push(h("div", {}, h("button", { class: "link", onclick: () => { T.manual = true; renderTicket(); }, text: "Can't find it? Type a ticker by hand" })));
   if (T.msg) kids.push(h("div", { class: "msg " + (T.msg.kind || ""), role: "status", text: T.msg.text }));
-  // keep typed values across re-render
-  const keep = ["bunit", "amt", "sqty", "msym", "mex"].map((id) => [id, $(id)?.value]);
-  const sa = $("sellall")?.checked;
+  // keep typed values across re-render, but not across a change of stock
+  const selKey = T.sel ? (T.sel.conid || T.sel.symbol + "@" + (T.sel.exchange || "")) : null;
+  const sameSel = selKey === T.selKey;
+  if (!sameSel) { T.selKey = selKey; T.pxEdited = T.dtEdited = false; }
+  const keep = ["msym", "mex"].concat(sameSel ? ["oqty"] : [], T.pxEdited ? ["opx"] : [], T.dtEdited ? ["odt"] : []).map((id) => [id, $(id)?.value]);
   const focused = document.activeElement?.id;
   box.replaceChildren(...kids);
   for (const [id, val] of keep) if (val && $(id)) $(id).value = val;
-  if (sa && $("sellall")) $("sellall").checked = true;
+  if (T.sel && !T.pxEdited && $("opx")) { const lq = T.quote || (T.sel.conid ? S.quotes[String(T.sel.conid)] : null); $("opx").value = num(lq?.price) != null ? String(+lq.price.toFixed(4)) : ""; }
+  if (!T.dtEdited && $("odt")) $("odt").value = localInput(Date.now());
   if (focused && $(focused)) $(focused).focus();
   buyPreview();
 }
+// "YYYY-MM-DDTHH:MM" in local time, for datetime-local inputs.
+function localInput(t) { const d = new Date(t); return new Date(t - d.getTimezoneOffset() * 60e3).toISOString().slice(0, 16); }
 function buyPreview() {
-  const out = $("bprev"), a = num($("amt")?.value);
+  const out = $("bprev"), n = num($("oqty")?.value);
   if (!out) return;
-  const q = T.quote || (T.sel?.conid ? S.quotes[String(T.sel.conid)] : null);
-  const px = num(q?.usdPrice);
-  if (!a || !px) { out.textContent = ""; return; }
-  out.textContent = $("bunit")?.value === "shares" ? "≈ " + usd(a * px) + " at " + usd(px) : "≈ " + qtyFmt(a / px) + " shares at " + usd(px);
+  const inst = T.sel || {};
+  const q = T.quote || (inst.conid ? S.quotes[String(inst.conid)] : null);
+  const usdPer = num(q?.usdPer) ?? (inst.ccy ? (major(inst.ccy) === "USD" ? 1 : num(S.fx[major(inst.ccy)]?.usdPer)) / minorDiv(inst.ccy) : null);
+  const px = num($("opx")?.value) ?? num(q?.price);
+  if (!n || !px || !usdPer) { out.textContent = ""; return; }
+  out.textContent = "≈ " + usd(n * px * usdPer) + " total at " + usd(px * usdPer) + " a share";
 }
 async function doSearch() {
   const q = (T.query || "").trim();
