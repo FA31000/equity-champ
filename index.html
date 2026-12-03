@@ -660,7 +660,7 @@ async function initIbkr() {
 // ---------- performance history ----------
 const HIST_STEPS = [[864e5, "FIVE_MINS", 5 * 60e3], [5 * 864e5, "THIRTY_MINS", 30 * 60e3], [14 * 864e5, "ONE_HOUR", 36e5], [60 * 864e5, "FOUR_HOURS", 4 * 36e5], [Infinity, "ONE_DAY", 864e5]];
 const S_HIST = {};
-const BENCH = "spx"; // S&P 500 benchmark, tracked via SPY and scaled to the starting cash
+const BENCH = "spx"; // S&P 500 total-return benchmark: SPY with dividends reinvested on the ex-date, scaled to the starting cash
 let histBusy = false, spyConid = null;
 async function spyId() {
   if (spyConid) return spyConid;
@@ -668,12 +668,22 @@ async function spyId() {
   if (!row) throw new Error("SPY not found");
   return (spyConid = row.underlying_contract_id);
 }
-async function bars(conid, ex, secType, step, count) {
+async function bars(conid, ex, secType, step, count, withDivs) {
   const input = { contract_id: conid, security_type: secType, step, step_count: count, outside_rth: true };
   if (ex && ex !== "SMART") input.exchange = ex;
+  if (withDivs) input.include_corporate_actions = true;
   const p = await ib("get_price_history", input);
   const t = p?.time || [], c = p?.close || [];
-  return t.map((x, i) => [Date.parse(x), num(c[i])]).filter((b) => b[1] != null && isFinite(b[0])).sort((a, b) => a[0] - b[0]);
+  const out = t.map((x, i) => [Date.parse(x), num(c[i])]).filter((b) => b[1] != null && isFinite(b[0])).sort((a, b) => a[0] - b[0]);
+  if (withDivs) out.divs = divsOf(p?.corp_actions);
+  return out;
+}
+// Cash dividends as [ex-date 09:30 New York time in UTC ms, amount per share], oldest first.
+function divsOf(ca) {
+  return (Array.isArray(ca) ? ca : []).filter((a) => a && a.type === "CashDividends" && /^\d{8}$/.test(String(a.date)) && num(a.value) > 0)
+    .map((a) => { const d = String(a.date), y = +d.slice(0, 4), mo = +d.slice(4, 6) - 1, da = +d.slice(6, 8);
+      return [Date.UTC(y, mo, da, 9, 30) - etOffsetH(Date.UTC(y, mo, da, 12)) * 36e5, num(a.value)]; })
+    .sort((a, b) => a[0] - b[0]);
 }
 function at(series, t) {
   if (!series || !series.length || series[0][0] > t) return null;
@@ -687,7 +697,7 @@ async function computeHistory(force) {
   const now = Date.now(), el = Math.max(now - c.startedAt, 60e3);
   const [, step, ms] = HIST_STEPS.find((x) => el <= x[0]);
   const fresh = SEATS.every((k) => !S.seats[k]?.uid || (S_HIST[k] && now - (S_HIST[k].computedAt || 0) < Math.max(5 * 60e3, ms) && S_HIST[k].fills === fillsSig(k)))
-    && S_HIST[BENCH] && S_HIST[BENCH].step === step && now - (S_HIST[BENCH].computedAt || 0) < Math.max(5 * 60e3, ms);
+    && S_HIST[BENCH] && S_HIST[BENCH].tr && S_HIST[BENCH].step === step && now - (S_HIST[BENCH].computedAt || 0) < Math.max(5 * 60e3, ms);
   if (fresh && !force) return;
   histBusy = true;
   try {
@@ -724,14 +734,21 @@ async function computeHistory(force) {
       await db.doc("history/" + k).set(doc).catch(() => {});
     }
     try {
-      const spy = await bars(await spyId(), "SMART", "STK", step, count);
+      const spy = await bars(await spyId(), "SMART", "STK", step, count, true);
       if (spy.length) {
+        // Total return: on each ex-date after the start, the dividend is reinvested in SPY at the ex-date price.
+        const divs = (spy.divs || []).filter(([t]) => t > c.startedAt);
+        const steps = [];
+        let f = 1;
+        for (const [t, d] of divs) { const px = at(spy, t) ?? spy[0][1]; f *= 1 + d / px; steps.push([t, f]); }
+        const factor = (t) => at(steps, t) ?? 1;
         const p0 = at(spy, c.startedAt) ?? spy[0][1];
-        const pts = grid.map((t) => [t, Math.round(c.startCash * (at(spy, t) ?? p0) / p0 * 100) / 100]);
+        const val = (t, px) => Math.round(c.startCash * px * factor(t) / p0 * 100) / 100;
+        const pts = grid.map((t) => [t, val(t, at(spy, t) ?? p0)]);
         const last = spy[spy.length - 1];
-        if (last[0] > c.startedAt) pts.push([last[0], Math.round(c.startCash * last[1] / p0 * 100) / 100]);
+        if (last[0] > c.startedAt) pts.push([last[0], val(last[0], last[1])]);
         pts.sort((a, b) => a[0] - b[0]);
-        const doc = { points: pts, step, computedAt: now, base: p0 };
+        const doc = { points: pts, step, computedAt: now, base: p0, tr: true, divs };
         S_HIST[BENCH] = doc;
         await db.doc("history/" + BENCH).set(doc).catch(() => {});
       }
@@ -770,7 +787,7 @@ function renderChart() {
   const Y = (v) => m.t + (hi - v) / (hi - lo) * (H - m.t - m.b);
   const NS = "http://www.w3.org/2000/svg";
   const sv = (tag, a) => { const e = document.createElementNS(NS, tag); for (const k in a) e.setAttribute(k, a[k]); return e; };
-  const svg = sv("svg", { viewBox: "0 0 " + W + " " + H, role: "img", "aria-label": "Portfolio value over time for each player, with the S&P 500 scaled to the same starting cash" });
+  const svg = sv("svg", { viewBox: "0 0 " + W + " " + H, role: "img", "aria-label": "Portfolio value over time for each player, with the S&P 500 (dividends reinvested) scaled to the same starting cash" });
   const money = (v) => "$" + v.toLocaleString("en-US", { maximumFractionDigits: ys < 1 ? 2 : 0, minimumFractionDigits: ys < 1 ? 2 : 0 });
   for (let v = lo; v <= hi + ys / 2; v += ys) {
     svg.append(sv("line", { class: "grid", x1: m.l, x2: W - m.r, y1: Y(v), y2: Y(v) }));
@@ -815,7 +832,7 @@ function renderChart() {
   hit.addEventListener("pointerleave", () => { xh.setAttribute("visibility", "hidden"); tip.hidden = true; });
   box.replaceChildren(svg, tip);
   const st = SEATS.map((k) => S_HIST[k]?.computedAt).filter(Boolean);
-  $("chartnote").textContent = st.length ? "Built from IBKR price history, last rebuilt " + dt(Math.min(...st)) + ". The grey S&P 500 line is SPY, scaled to the same starting cash. The time axis runs from the game start to now." : (S.ibkr === "ready" ? "Building the history from IBKR…" : "The full history appears once a player with IBKR opens the page.");
+  $("chartnote").textContent = st.length ? "Built from IBKR price history, last rebuilt " + dt(Math.min(...st)) + ". The grey S&P 500 line is SPY with dividends reinvested, scaled to the same starting cash. The time axis runs from the game start to now." : (S.ibkr === "ready" ? "Building the history from IBKR…" : "The full history appears once a player with IBKR opens the page.");
 }
 let lastW = 0;
 new ResizeObserver(() => { const w = $("chart")?.clientWidth || 0; if (Math.abs(w - lastW) > 8) { lastW = w; renderChart(); } }).observe(document.body);
