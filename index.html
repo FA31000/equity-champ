@@ -7,7 +7,7 @@
 :root {
   --bg: #eef1ee; --surface: #ffffff; --sunk: #e4e8e4; --ink: #15201b; --muted: #5a6962; --line: #d3d9d4;
   --p1: #2550c4; --p1-soft: #e3e9fb; --p2: #b8501a; --p2-soft: #f8e7dc;
-  --up: #0f7a55; --down: #bf3329; --warn: #9a6a00; --warn-soft: #fbf0d4;
+  --up: #0f7a55; --down: #bf3329; --warn: #9a6a00; --warn-soft: #fbf0d4; --spx: #6b7570;
   --focus: #2550c4;
   --f-display: "Bricolage Grotesque", "Segoe UI", system-ui, sans-serif;
   --f-body: "Instrument Sans", "Segoe UI", system-ui, sans-serif;
@@ -16,11 +16,11 @@
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
   --bg: #0e1311; --surface: #161d1a; --sunk: #111714; --ink: #e5ece8; --muted: #8fa098; --line: #28322e;
   --p1: #7393f5; --p1-soft: #1b2440; --p2: #e07a3c; --p2-soft: #3a2418;
-  --up: #43cf97; --down: #ff7d70; --warn: #f2c14e; --warn-soft: #33290f; --focus: #86a3ff; color-scheme: dark } }
+  --up: #43cf97; --down: #ff7d70; --warn: #f2c14e; --warn-soft: #33290f; --spx: #9aa59f; --focus: #86a3ff; color-scheme: dark } }
 :root[data-theme="dark"] {
   --bg: #0e1311; --surface: #161d1a; --sunk: #111714; --ink: #e5ece8; --muted: #8fa098; --line: #28322e;
   --p1: #7393f5; --p1-soft: #1b2440; --p2: #e07a3c; --p2-soft: #3a2418;
-  --up: #43cf97; --down: #ff7d70; --warn: #f2c14e; --warn-soft: #33290f; --focus: #86a3ff; color-scheme: dark }
+  --up: #43cf97; --down: #ff7d70; --warn: #f2c14e; --warn-soft: #33290f; --spx: #9aa59f; --focus: #86a3ff; color-scheme: dark }
 * { box-sizing: border-box }
 body { background: var(--bg); color: var(--ink); font-family: var(--f-body); font-size: 15px; line-height: 1.5 }
 .wrap { max-width: 1120px; margin: 0 auto; padding-block: 28px 64px;
@@ -540,7 +540,14 @@ async function initIbkr() {
 // ---------- performance history ----------
 const HIST_STEPS = [[864e5, "FIVE_MINS", 5 * 60e3], [5 * 864e5, "THIRTY_MINS", 30 * 60e3], [14 * 864e5, "ONE_HOUR", 36e5], [60 * 864e5, "FOUR_HOURS", 4 * 36e5], [Infinity, "ONE_DAY", 864e5]];
 const S_HIST = {};
-let histBusy = false;
+const BENCH = "spx"; // S&P 500 benchmark, tracked via SPY and scaled to the starting cash
+let histBusy = false, spyConid = null;
+async function spyId() {
+  if (spyConid) return spyConid;
+  const row = (await searchStocks("SPY")).find((r) => r.symbol === "SPY" && r.country_code === "US");
+  if (!row) throw new Error("SPY not found");
+  return (spyConid = row.underlying_contract_id);
+}
 async function bars(conid, ex, secType, step, count) {
   const input = { contract_id: conid, security_type: secType, step, step_count: count, outside_rth: true };
   if (ex && ex !== "SMART") input.exchange = ex;
@@ -559,7 +566,8 @@ async function computeHistory(force) {
   if (histBusy || S.ibkr !== "ready" || !canWrite() || !c.startedAt) return;
   const now = Date.now(), el = Math.max(now - c.startedAt, 60e3);
   const [, step, ms] = HIST_STEPS.find((x) => el <= x[0]);
-  const fresh = SEATS.every((k) => !S.seats[k]?.uid || (S_HIST[k] && now - (S_HIST[k].computedAt || 0) < Math.max(5 * 60e3, ms) && S_HIST[k].fills === fillsSig(k)));
+  const fresh = SEATS.every((k) => !S.seats[k]?.uid || (S_HIST[k] && now - (S_HIST[k].computedAt || 0) < Math.max(5 * 60e3, ms) && S_HIST[k].fills === fillsSig(k)))
+    && S_HIST[BENCH] && S_HIST[BENCH].step === step && now - (S_HIST[BENCH].computedAt || 0) < Math.max(5 * 60e3, ms);
   if (fresh && !force) return;
   histBusy = true;
   try {
@@ -595,6 +603,19 @@ async function computeHistory(force) {
       S_HIST[k] = doc;
       await db.doc("history/" + k).set(doc).catch(() => {});
     }
+    try {
+      const spy = await bars(await spyId(), "SMART", "STK", step, count);
+      if (spy.length) {
+        const p0 = at(spy, c.startedAt) ?? spy[0][1];
+        const pts = grid.map((t) => [t, Math.round(c.startCash * (at(spy, t) ?? p0) / p0 * 100) / 100]);
+        const last = spy[spy.length - 1];
+        if (last[0] > c.startedAt) pts.push([last[0], Math.round(c.startCash * last[1] / p0 * 100) / 100]);
+        pts.sort((a, b) => a[0] - b[0]);
+        const doc = { points: pts, step, computedAt: now, base: p0 };
+        S_HIST[BENCH] = doc;
+        await db.doc("history/" + BENCH).set(doc).catch(() => {});
+      }
+    } catch (e) { if (e?.code) throw e; console.warn("benchmark", e); }
     renderChart();
   } catch (e) { if (e?.code) ibErr(e); else console.warn("history", e); }
   finally { histBusy = false; }
@@ -610,12 +631,14 @@ function renderChart() {
     const pts = (S_HIST[k]?.points || []).filter((p) => p[0] >= (c.startedAt || 0)).slice();
     if (!pts.length && c.startedAt) pts.push([c.startedAt, c.startCash]);
     pts.push([Date.now(), Math.round(value(k).total * 100) / 100]);
-    return { k, pts };
+    return { k, pts, name: nm(k) };
   });
-  $("legend").replaceChildren(...series.map((s) => h("span", {}, h("i", { style: "background:var(--" + s.k + ")" }), nm(s.k))));
+  const bpts = (S_HIST[BENCH]?.points || []).filter((p) => p[0] >= (c.startedAt || 0));
+  if (series.length && bpts.length) series.push({ k: BENCH, pts: bpts, name: "S&P 500", bench: true });
+  $("legend").replaceChildren(...series.map((s) => h("span", {}, h("i", { style: "background:var(--" + s.k + ")" }), s.name)));
   if (!c.startedAt || !series.length) { box.replaceChildren(h("div", { class: "empty", text: "The chart starts when the game starts." })); return; }
   const W = Math.max(300, box.clientWidth || 600), H = Math.round(Math.min(320, Math.max(200, W * 0.42)));
-  const m = { l: 62, r: 92, t: 12, b: 26 };
+  const m = { l: 62, r: 112, t: 12, b: 26 };
   const x0 = c.startedAt, x1 = Math.max(Date.now(), x0 + 60e3);
   let lo = c.startCash, hi = c.startCash;
   for (const s of series) for (const [, v] of s.pts) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
@@ -627,7 +650,7 @@ function renderChart() {
   const Y = (v) => m.t + (hi - v) / (hi - lo) * (H - m.t - m.b);
   const NS = "http://www.w3.org/2000/svg";
   const sv = (tag, a) => { const e = document.createElementNS(NS, tag); for (const k in a) e.setAttribute(k, a[k]); return e; };
-  const svg = sv("svg", { viewBox: "0 0 " + W + " " + H, role: "img", "aria-label": "Portfolio value over time for each player" });
+  const svg = sv("svg", { viewBox: "0 0 " + W + " " + H, role: "img", "aria-label": "Portfolio value over time for each player, with the S&P 500 scaled to the same starting cash" });
   const money = (v) => "$" + v.toLocaleString("en-US", { maximumFractionDigits: ys < 1 ? 2 : 0, minimumFractionDigits: ys < 1 ? 2 : 0 });
   for (let v = lo; v <= hi + ys / 2; v += ys) {
     svg.append(sv("line", { class: "grid", x1: m.l, x2: W - m.r, y1: Y(v), y2: Y(v) }));
@@ -644,14 +667,14 @@ function renderChart() {
   const ends = [];
   for (const s of series) {
     const d = s.pts.map(([t, v], i) => (i ? "L" : "M") + X(t).toFixed(1) + " " + Y(v).toFixed(1)).join(" ");
-    svg.append(sv("path", { d, fill: "none", stroke: "var(--" + s.k + ")", "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" }));
+    svg.append(sv("path", { d, fill: "none", stroke: "var(--" + s.k + ")", "stroke-width": s.bench ? 1.5 : 2, "stroke-linejoin": "round", "stroke-linecap": "round" }));
     const [lt, lv] = s.pts[s.pts.length - 1];
-    svg.append(sv("circle", { cx: X(lt), cy: Y(lv), r: 4, fill: "var(--" + s.k + ")", stroke: "var(--surface)", "stroke-width": 2 }));
-    ends.push({ k: s.k, y: Y(lv), v: lv });
+    svg.append(sv("circle", { cx: X(lt), cy: Y(lv), r: s.bench ? 3 : 4, fill: "var(--" + s.k + ")", stroke: "var(--surface)", "stroke-width": 2 }));
+    ends.push({ name: s.name, y: Y(lv), v: lv });
   }
   ends.sort((a, b) => a.y - b.y);
   for (let i = 1; i < ends.length; i++) if (ends[i].y - ends[i - 1].y < 16) ends[i].y = ends[i - 1].y + 16;
-  for (const e of ends) { const t = sv("text", { class: "lbl", x: W - m.r + 10, y: e.y + 4 }); t.textContent = nm(e.k) + " " + money(Math.round(e.v)); svg.append(t); }
+  for (const e of ends) { const t = sv("text", { class: "lbl", x: W - m.r + 10, y: e.y + 4 }); t.textContent = e.name + " " + money(Math.round(e.v)); svg.append(t); }
   const xh = sv("line", { class: "xh", y1: m.t, y2: H - m.b, visibility: "hidden" });
   svg.append(xh);
   const hit = sv("rect", { x: m.l, y: m.t, width: W - m.l - m.r, height: H - m.t - m.b, fill: "transparent" });
@@ -662,7 +685,7 @@ function renderChart() {
     const t = x0 + (Math.min(Math.max(sx, m.l), W - m.r) - m.l) / (W - m.l - m.r) * span;
     xh.setAttribute("x1", X(t)); xh.setAttribute("x2", X(t)); xh.setAttribute("visibility", "visible");
     tip.replaceChildren(h("b", { text: new Date(t).toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) }),
-      ...series.map((s) => { const v = at(s.pts, t) ?? s.pts[0][1]; return h("span", {}, h("span", { class: "sw", style: "background:var(--" + s.k + ")" }), nm(s.k) + " ", h("span", { class: "mono", text: usd(v) + " (" + pct(v / c.startCash - 1) + ")" })); }));
+      ...series.map((s) => { const v = at(s.pts, t) ?? s.pts[0][1]; return h("span", {}, h("span", { class: "sw", style: "background:var(--" + s.k + ")" }), s.name + " ", h("span", { class: "mono", text: usd(v) + " (" + pct(v / c.startCash - 1) + ")" })); }));
     tip.hidden = false;
     const px = X(t) * r.width / W;
     tip.style.left = Math.min(Math.max(px + 12, 0), r.width - tip.offsetWidth) + "px";
@@ -672,7 +695,7 @@ function renderChart() {
   hit.addEventListener("pointerleave", () => { xh.setAttribute("visibility", "hidden"); tip.hidden = true; });
   box.replaceChildren(svg, tip);
   const st = SEATS.map((k) => S_HIST[k]?.computedAt).filter(Boolean);
-  $("chartnote").textContent = st.length ? "Built from IBKR price history, last rebuilt " + dt(Math.min(...st)) + ". The time axis runs from the game start to now." : (S.ibkr === "ready" ? "Building the history from IBKR…" : "The full history appears once a player with IBKR opens the page.");
+  $("chartnote").textContent = st.length ? "Built from IBKR price history, last rebuilt " + dt(Math.min(...st)) + ". The grey S&P 500 line is SPY, scaled to the same starting cash. The time axis runs from the game start to now." : (S.ibkr === "ready" ? "Building the history from IBKR…" : "The full history appears once a player with IBKR opens the page.");
 }
 let lastW = 0;
 new ResizeObserver(() => { const w = $("chart")?.clientWidth || 0; if (Math.abs(w - lastW) > 8) { lastW = w; renderChart(); } }).observe(document.body);
